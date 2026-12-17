@@ -2411,53 +2411,53 @@ export default function App() {
 
             <div className="space-y-4 text-[13px] leading-relaxed">
               <div className="flex">
-                <span className="w-24">Dasar</span>
-                <span className="w-4">:</span>
-                <div className="flex-1 space-y-1">
+                <span className="w-24 shrink-0">Dasar</span>
+                <span className="w-4 shrink-0">:</span>
+                <div className="flex-1 min-w-0 space-y-1">
                   {(header.dasarPoints || []).map((point, idx) => (
-                    <div key={idx} className="flex gap-2">
-                       <span>{idx + 1}.</span>
-                       <p className="flex-1">{point}</p>
+                    <div key={idx} className="flex gap-2 items-start">
+                       <span className="shrink-0 w-5">{idx + 1}.</span>
+                       <p className="flex-1 text-justify">{point}</p>
                     </div>
                   ))}
                 </div>
               </div>
 
               <div className="flex">
-                <span className="w-24">Tujuan</span>
-                <span className="w-4">:</span>
-                <div className="flex-1">{header.tujuan}</div>
+                <span className="w-24 shrink-0">Tujuan</span>
+                <span className="w-4 shrink-0">:</span>
+                <div className="flex-1 min-w-0 text-justify">{header.tujuan}</div>
               </div>
 
               <div className="flex">
-                <span className="w-24">Waktu</span>
-                <span className="w-4">:</span>
-                <div className="flex-1">Tanggal {header.tujuanStartDate} s.d {header.tujuanEndDate}</div>
+                <span className="w-24 shrink-0">Waktu</span>
+                <span className="w-4 shrink-0">:</span>
+                <div className="flex-1 min-w-0">Tanggal {header.tujuanStartDate} s.d {header.tujuanEndDate}</div>
               </div>
 
               <div className="flex">
-                <span className="w-24">Tempat</span>
-                <span className="w-4">:</span>
-                <div className="flex-1">{header.place}</div>
+                <span className="w-24 shrink-0">Tempat</span>
+                <span className="w-4 shrink-0">:</span>
+                <div className="flex-1 min-w-0 text-justify">{header.place}</div>
               </div>
 
               <div className="flex">
-                <span className="w-24">Hasil</span>
-                <span className="w-4">:</span>
-                <div className="flex-1">
-                  <p>{header.hasilDescriptive}</p>
+                <span className="w-24 shrink-0">Hasil</span>
+                <span className="w-4 shrink-0">:</span>
+                <div className="flex-1 min-w-0">
+                  <p className="text-justify">{header.hasilDescriptive}</p>
                   <div className="mt-2 space-y-2">
                     {(header.hasilPoints || []).map((point, idx) => (
-                      <div key={idx} className="flex gap-2">
-                         <span>{idx + 1}.</span>
-                         <p className="flex-1">{point}</p>
+                      <div key={idx} className="flex gap-2 items-start">
+                         <span className="shrink-0 w-5">{idx + 1}.</span>
+                         <p className="flex-1 text-justify whitespace-pre-line">{point}</p>
                       </div>
                     ))}
                   </div>
                 </div>
               </div>
 
-              <p className="mt-4">Demikian Laporan Perjalanan Dinas ini dibuat untuk diketahui sebagaimana mestinya.</p>
+              <p className="mt-4 text-justify">Demikian Laporan Perjalanan Dinas ini dibuat untuk diketahui sebagaimana mestinya.</p>
             </div>
 
             <div className="mt-16 grid grid-cols-2 text-[13px]">
