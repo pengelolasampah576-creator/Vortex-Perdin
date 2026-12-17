@@ -30,12 +30,23 @@ import {
   Download,
   Upload,
   PlusCircle,
-  Users
+  Users,
+  Link2,
+  X,
+  Check,
+  RefreshCw,
+  Clipboard
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { STAFF_DATABASE, StaffMember } from './constants';
 import WorksheetHistory from './components/WorksheetHistory';
 import { StaffManager } from './components/StaffManager';
+import {
+  extractSppdFromUrl,
+  normalizeSppdPayload,
+  parsePastedSppdText,
+  SppdSyncResult
+} from './lib/sppdBridge';
 
 // --- Utilities ---
 
@@ -155,6 +166,12 @@ export default function App() {
   });
   const [activeWorksheetId, setActiveWorksheetId] = useState<string | null>(null);
   const [historySearchTerm, setHistorySearchTerm] = useState('');
+
+  // SPPD Smart integration states
+  const [syncNotice, setSyncNotice] = useState<SppdSyncResult | null>(null);
+  const [isSyncModalOpen, setIsSyncModalOpen] = useState(false);
+  const [syncPasteInput, setSyncPasteInput] = useState('');
+  const [syncPasteError, setSyncPasteError] = useState('');
 
   const STAFF_STORAGE_KEY = 'smart_spj_staff_db_v2';
   const [staffList, setStaffList] = useState<StaffMember[]>(() => {
@@ -287,15 +304,77 @@ export default function App() {
 
   const [header, setHeader] = useState<DocHeader>(defaultHeader);
   const [persons, setPersons] = useState<Person[]>(defaultPersons);
+  const staffListRef = useRef<StaffMember[]>(staffList);
+  const headerRef = useRef<DocHeader>(header);
 
-  // Load data from localStorage on mount (Initial quick load)
   useEffect(() => {
+    staffListRef.current = staffList;
+  }, [staffList]);
+
+  useEffect(() => {
+    headerRef.current = header;
+  }, [header]);
+
+  const applySppdSync = (syncResult: SppdSyncResult, baseHeaderOverride?: DocHeader) => {
+    const base = baseHeaderOverride || headerRef.current;
+    const nextHeader: DocHeader = {
+      ...base,
+      ...syncResult.headerPatch
+    };
+
+    setHeader(nextHeader);
+    if (syncResult.persons && syncResult.persons.length > 0) {
+      setPersons(syncResult.persons);
+      try {
+        localStorage.setItem(
+          STORAGE_KEY,
+          JSON.stringify({
+            header: nextHeader,
+            persons: syncResult.persons,
+            savedAt: new Date().toISOString()
+          })
+        );
+      } catch (e) {
+        console.error('Failed to persist synced SPPD data', e);
+      }
+    } else {
+      setPersons((prev) => {
+        const updated = prev.map((p) => ({
+          ...p,
+          spdNumber: nextHeader.spdNumber || p.spdNumber,
+          spdDate: nextHeader.spdDate || p.spdDate
+        }));
+        try {
+          localStorage.setItem(
+            STORAGE_KEY,
+            JSON.stringify({
+              header: nextHeader,
+              persons: updated,
+              savedAt: new Date().toISOString()
+            })
+          );
+        } catch (e) {
+          console.error('Failed to persist synced SPPD header', e);
+        }
+        return updated;
+      });
+    }
+
+    setActiveWorksheetId(null);
+    setSidebarTab('form');
+    setSyncNotice(syncResult);
+  };
+
+  // Load data from localStorage on mount, then apply URL parameters from SPPD Smart if present
+  useEffect(() => {
+    let loadedHeader: DocHeader = { ...defaultHeader };
     const savedData = localStorage.getItem(STORAGE_KEY);
     if (savedData) {
       try {
         const { header: savedHeader, persons: savedPersons } = JSON.parse(savedData);
         if (savedHeader) {
-          setHeader(prev => ({ ...prev, ...savedHeader }));
+          loadedHeader = { ...defaultHeader, ...savedHeader };
+          setHeader(loadedHeader);
         }
         if (savedPersons) {
           const migratedPersons = savedPersons.map((p: any) => ({
@@ -303,8 +382,8 @@ export default function App() {
             jabatan: p.jabatan ?? '',
             unitKerja: p.unitKerja ?? 'Inspektorat Daerah Kabupaten Tabalong',
             riilDescription: p.riilDescription ?? 'Biaya penginapan pegawai dibawah ini yang tidak dapat diperoleh bukti-bukti pengeluaran meliputi :',
-            spdNumber: p.spdNumber ?? header.spdNumber,
-            spdDate: p.spdDate ?? header.spdDate,
+            spdNumber: p.spdNumber ?? loadedHeader.spdNumber,
+            spdDate: p.spdDate ?? loadedHeader.spdDate,
             riilPercentage: p.riilPercentage ?? 30,
             expenses: p.expenses.map((e: any) => ({
               ...e,
@@ -318,6 +397,71 @@ export default function App() {
         console.error('Failed to load saved data', e);
       }
     }
+
+    // Check URLSearchParams pushed by SPPD Smart (?nama=...&tanggal=...&tema=...&tujuan=...)
+    const urlSync = extractSppdFromUrl(staffListRef.current);
+    if (urlSync) {
+      applySppdSync(urlSync, loadedHeader);
+      // Clean URL query params so subsequent page reloads won't overwrite user edits
+      if (window.history && window.history.replaceState && window.location.search) {
+        const cleanUrl = window.location.pathname + window.location.hash;
+        window.history.replaceState({}, document.title, cleanUrl);
+      }
+    }
+  }, []);
+
+  // Listen for cross-origin postMessage from SPPD Smart (VortexBridging.tsx)
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      const payload = event.data;
+      if (!payload || typeof payload !== 'object') return;
+
+      const msgType = typeof payload.type === 'string' ? payload.type.toLowerCase() : '';
+      const isSyncMessage =
+        msgType === 'vortex_perdin_sync' ||
+        msgType === 'sppd_smart_sync' ||
+        msgType === 'sppd_sync';
+
+      if (!isSyncMessage) return;
+
+      const syncResult = normalizeSppdPayload(payload, staffListRef.current, 'postMessage');
+      if (syncResult) {
+        applySppdSync(syncResult);
+        try {
+          if (event.source && typeof (event.source as Window).postMessage === 'function') {
+            (event.source as Window).postMessage(
+              {
+                type: 'vortex_perdin_ack',
+                status: 'ok',
+                app: 'vortex-perdin',
+                receivedAt: new Date().toISOString()
+              },
+              '*'
+            );
+          }
+        } catch (err) {
+          console.warn('Could not send acknowledgement to parent/opener:', err);
+        }
+      }
+    };
+
+    window.addEventListener('message', handleMessage);
+
+    // Notify parent iframe host or opener window that Vortex Perdin is mounted & ready to receive sync messages
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'vortex_perdin_ready', app: 'vortex-perdin' }, '*');
+      }
+      if (window.opener && typeof window.opener.postMessage === 'function') {
+        window.opener.postMessage({ type: 'vortex_perdin_ready', app: 'vortex-perdin' }, '*');
+      }
+    } catch {
+      // Ignore cross-origin frame access errors
+    }
+
+    return () => {
+      window.removeEventListener('message', handleMessage);
+    };
   }, []);
 
 
@@ -490,34 +634,82 @@ export default function App() {
           const parsed = JSON.parse(event.target?.result as string);
           if (Array.isArray(parsed)) {
             const validated = parsed.filter(item => item.id && item.header && item.persons);
-            if (validated.length === 0) {
-              alert('File cadangan tidak valid atau kosong.');
+            if (validated.length > 0) {
+              if(confirm(`Apakah Anda yakin ingin mengimpor ${validated.length} dokumen SPJ dari file cadangan ini?`)) {
+                setHistory(prev => {
+                  const merged = [...prev];
+                  validated.forEach(item => {
+                    const idx = merged.findIndex(m => m.id === item.id);
+                    if (idx > -1) {
+                      merged[idx] = item;
+                    } else {
+                      merged.push(item);
+                    }
+                  });
+                  localStorage.setItem('smart_spj_history_v1', JSON.stringify(merged));
+                  return merged;
+                });
+                alert('Histori berhasil diimpor!');
+              }
               return;
             }
-            if(confirm(`Apakah Anda yakin ingin mengimpor ${validated.length} dokumen SPJ dari file cadangan ini?`)) {
-              setHistory(prev => {
-                const merged = [...prev];
-                validated.forEach(item => {
-                  const idx = merged.findIndex(m => m.id === item.id);
-                  if (idx > -1) {
-                    merged[idx] = item;
-                  } else {
-                    merged.push(item);
-                  }
-                });
-                localStorage.setItem('smart_spj_history_v1', JSON.stringify(merged));
-                return merged;
-              });
-              alert('Histori berhasil diimpor!');
+            // Fallback: check if array contains SPPD Smart records
+            const sppdCandidate = parsed[0] ? normalizeSppdPayload(parsed[0], staffList, 'manual') : null;
+            if (sppdCandidate) {
+              applySppdSync(sppdCandidate);
+              alert('Data dari SPPD Smart berhasil dimuat ke Form SPJ!');
+              return;
+            }
+            alert('File cadangan tidak valid atau kosong.');
+          } else if (parsed && typeof parsed === 'object') {
+            // Support single SPPD Smart JSON or single worksheet JSON
+            const sppdSync = normalizeSppdPayload(parsed, staffList, 'manual');
+            if (sppdSync) {
+              applySppdSync(sppdSync);
+              alert('Data dari SPPD Smart berhasil dimuat ke Form SPJ!');
+            } else {
+              alert('Format JSON tidak dikenali sebagai data SPJ atau SPPD Smart.');
             }
           } else {
-            alert('Format file salah. File cadangan harus berupa array JSON.');
+            alert('Format file salah. File harus berupa JSON.');
           }
         } catch (err) {
-          alert('Gagal membaca file cadangan. Pastikan file berupa backup JSON dari Smart SPJ.');
+          alert('Gagal membaca file JSON. Pastikan format berkas valid.');
         }
       };
+      e.target.value = '';
     }
+  };
+
+  const handleApplyPastedSync = () => {
+    const parsed = parsePastedSppdText(syncPasteInput, staffList);
+    if (!parsed) {
+      setSyncPasteError('Format tidak terbaca. Tempel JSON, URL Sinkron, atau teks dari SPPD Smart (misal: Nama: ..., Tanggal: ..., Tema: ..., Tujuan: ...).');
+      return;
+    }
+    applySppdSync(parsed);
+    setSyncPasteError('');
+    setSyncPasteInput('');
+    setIsSyncModalOpen(false);
+  };
+
+  const handleSyncJsonFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const content = String(ev.target?.result || '');
+      const parsed = parsePastedSppdText(content, staffList);
+      if (parsed) {
+        applySppdSync(parsed);
+        setSyncPasteError('');
+        setIsSyncModalOpen(false);
+      } else {
+        setSyncPasteError('File JSON tidak memuat data SPPD Smart yang valid.');
+      }
+    };
+    reader.readAsText(file, 'UTF-8');
+    e.target.value = '';
   };
 
   const filteredStaff = useMemo(() => {
@@ -649,6 +841,19 @@ export default function App() {
               <p className="text-slate-400 text-sm font-bold tracking-wide uppercase text-indigo-300">Inspektorat Tabalong</p>
               <p className="text-slate-500 text-[11px] font-medium tracking-wide mt-1">Sistem Administrasi & Pelaporan SPJ Perjalanan Dinas</p>
             </div>
+
+            {syncNotice && (
+              <div className="mb-6 p-3.5 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs flex items-start gap-2.5">
+                <Link2 size={16} className="shrink-0 mt-0.5 text-emerald-400" />
+                <div className="min-w-0">
+                  <p className="font-bold text-emerald-200">Data SPPD Smart Diterima!</p>
+                  <p className="text-[10px] text-emerald-300/80 mt-0.5 line-clamp-2">
+                    {syncNotice.summary.tujuan || syncNotice.summary.place || 'Data perjalanan dinas siap digunakan.'}
+                    {syncNotice.summary.personCount > 0 ? ` (${syncNotice.summary.personCount} pelaksana)` : ''}
+                  </p>
+                </div>
+              </div>
+            )}
 
             <form onSubmit={handlePasscodeSubmit} className="space-y-6">
               <div className="space-y-2">
@@ -863,13 +1068,24 @@ export default function App() {
                     </button>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2 pt-1.5 border-t border-white/5">
+                  <div className="grid grid-cols-3 gap-2 pt-1.5 border-t border-white/5">
                     <button 
                       onClick={handleReset}
                       className="flex items-center justify-center gap-1 bg-white/5 hover:bg-white/10 text-slate-400 hover:text-white font-black py-1.5 rounded-lg transition-all border border-white/5 uppercase text-[8px] tracking-wider active:scale-95"
                     >
                       <RotateCcw size={9} />
                       Reset Form
+                    </button>
+                    <button 
+                      onClick={() => {
+                        setSyncPasteError('');
+                        setIsSyncModalOpen(true);
+                      }}
+                      className="flex items-center justify-center gap-1 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 hover:text-cyan-200 font-black py-1.5 rounded-lg transition-all border border-cyan-500/25 uppercase text-[8px] tracking-wider active:scale-95"
+                      title="Sinkronkan atau tempel data dari SPPD Smart"
+                    >
+                      <Link2 size={9} />
+                      SPPD Smart
                     </button>
                     <button 
                       onClick={handleManualSave}
@@ -891,6 +1107,34 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+
+                {syncNotice && (
+                  <div className="mb-3 p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-200 text-[11px] flex items-start justify-between gap-2.5 shrink-0 no-print">
+                    <div className="flex items-start gap-2 min-w-0">
+                      <CheckCircle2 size={14} className="text-emerald-400 shrink-0 mt-0.5" />
+                      <div className="min-w-0">
+                        <p className="font-bold text-emerald-300 text-[11px]">
+                          Tersinkron dari SPPD Smart ({syncNotice.source === 'url' ? 'URL' : syncNotice.source === 'postMessage' ? 'Live Bridge' : 'Impor'})
+                        </p>
+                        <p className="text-[10px] text-emerald-200/80 mt-0.5 truncate">
+                          {syncNotice.summary.tujuan || syncNotice.summary.place || 'Data kegiatan diperbarui'}
+                        </p>
+                        {syncNotice.summary.personNames.length > 0 && (
+                          <p className="text-[9px] text-emerald-300/70 mt-0.5 truncate">
+                            Pelaksana: {syncNotice.summary.personNames.join(', ')}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => setSyncNotice(null)}
+                      className="text-emerald-400/60 hover:text-emerald-200 p-1"
+                      title="Tutup notifikasi"
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                )}
 
                 <div className={`space-y-6 flex-grow overflow-y-auto scrollbar-thin scrollbar-thumb-indigo-500/30 scrollbar-track-white/5 pr-4 -mr-2 ${sidebarWidth === 'wide' ? 'max-w-4xl mx-auto w-full' : ''}`}>
                   <div className="space-y-6 pb-8">
@@ -2403,6 +2647,99 @@ export default function App() {
             * Gunakan browser Chrome atau Edge untuk hasil cetak terbaik. Aktifkan "Backround Graphics" di menu printer.
         </div>
       </div>
+
+      {/* SPPD Smart Sync Modal */}
+      <AnimatePresence>
+        {isSyncModalOpen && (
+          <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 no-print">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 10 }}
+              className="w-full max-w-lg bg-slate-900 border border-white/15 rounded-3xl p-6 shadow-2xl text-slate-200 space-y-5"
+            >
+              <div className="flex items-center justify-between border-b border-white/10 pb-4">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-cyan-500/20 border border-cyan-500/30 flex items-center justify-center text-cyan-300">
+                    <Link2 size={20} />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-black text-white uppercase tracking-wide">Integrasi SPPD Smart</h3>
+                    <p className="text-[11px] text-slate-400">Otomatis via URL / postMessage atau tempel data langsung</p>
+                  </div>
+                </div>
+                <button
+                  onClick={() => setIsSyncModalOpen(false)}
+                  className="p-2 rounded-xl bg-white/5 hover:bg-white/10 text-slate-400 hover:text-white transition-colors"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+
+              <div className="p-3.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 space-y-1.5 text-[11px]">
+                <div className="flex items-center gap-2 font-bold text-emerald-300">
+                  <RefreshCw size={13} />
+                  <span>Penerima Otomatis Aktif (URL &amp; postMessage)</span>
+                </div>
+                <p className="text-slate-300/90 leading-relaxed">
+                  Vortex Perdin kini otomatis menangkap parameter URL (<code className="text-cyan-300 font-mono">?nama=...&amp;tanggal=...&amp;tema=...&amp;tujuan=...</code>) maupun pesan <code className="text-cyan-300 font-mono">vortex_perdin_sync</code> dari SPPD Smart serta mencocokkan NIP &amp; jabatan dari Database Pegawai.
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                <label className="text-[10px] font-black uppercase tracking-widest text-slate-400 flex items-center gap-1.5">
+                  <Clipboard size={12} />
+                  Tempel Data JSON / Teks / URL dari SPPD Smart
+                </label>
+                <textarea
+                  value={syncPasteInput}
+                  onChange={(e) => {
+                    setSyncPasteInput(e.target.value);
+                    if (syncPasteError) setSyncPasteError('');
+                  }}
+                  placeholder={`Contoh teks atau JSON dari SPPD Smart:\nNama: Wahyu Gunawan, S.Pd.\nTanggal: 15 - 18 Oktober 2025\nTema: Mengikuti Kegiatan FGD Probity Audit\nTujuan: Banjarbaru`}
+                  className="w-full h-36 bg-slate-950/80 border border-white/10 rounded-2xl p-3.5 text-xs text-white placeholder-slate-600 focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500 outline-none font-mono resize-y"
+                />
+                {syncPasteError && (
+                  <p className="text-xs text-red-400 font-semibold">{syncPasteError}</p>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-white/10">
+                <label className="px-3.5 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-slate-300 hover:text-white cursor-pointer flex items-center gap-2 transition-colors">
+                  <Upload size={14} />
+                  Pilih File JSON
+                  <input
+                    type="file"
+                    accept=".json"
+                    onChange={handleSyncJsonFileUpload}
+                    className="hidden"
+                  />
+                </label>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsSyncModalOpen(false)}
+                    className="px-4 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 text-xs font-bold text-slate-300 transition-colors"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleApplyPastedSync}
+                    disabled={!syncPasteInput.trim()}
+                    className="px-4 py-2.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-black uppercase tracking-wider flex items-center gap-1.5 transition-colors shadow-lg shadow-cyan-500/20"
+                  >
+                    <Check size={14} />
+                    Terapkan ke Form SPJ
+                  </button>
+                </div>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
       </>
       )}
 
